@@ -7,7 +7,6 @@ use axum::{
 	routing::get,
 };
 use dlna::FolderNode;
-use local_ip_address::local_ip;
 use spritz_core::{
 	album_art_sidecar, decode_rel_path, find_media_with_progress, is_audio, media_url_path,
 	open_media_file, sort_media_paths, unique_canonical_roots, valid_http_host,
@@ -122,7 +121,7 @@ pub async fn start_server(
 		tracing::debug!("  {}", file.display());
 	}
 
-	let ip = advertised_ip(bind, local_ip().ok());
+	let ip = advertised_ip(bind, primary_ipv4());
 	let friendly_name = friendly_name(name);
 
 	let clients = dlna::clients::ClientTracker::default();
@@ -582,9 +581,39 @@ pub fn bound_addresses(bind: IpAddr) -> Option<Vec<std::net::Ipv4Addr>> {
 	}
 }
 
+/// The host's primary IPv4 address: the source address the OS would use to
+/// reach a host outside the local network, so the address of the interface
+/// that carries the default route.
+///
+/// A UDP `connect` only consults the routing table and sends nothing; the
+/// target is in TEST-NET-1 (RFC 5737), a range reserved for documentation
+/// that no real host uses. Without a default route, falls back to the first
+/// non-loopback IPv4 address of an interface that is up.
+#[must_use]
+pub fn primary_ipv4() -> Option<IpAddr> {
+	let routed = std::net::UdpSocket::bind(("0.0.0.0", 0))
+		.and_then(|s| {
+			s.connect(("192.0.2.1", 9))?;
+			s.local_addr()
+		})
+		.ok()
+		.map(|a| a.ip())
+		.filter(|ip| !ip.is_unspecified() && !ip.is_loopback());
+	routed.or_else(|| {
+		if_addrs::get_if_addrs()
+			.unwrap_or_default()
+			.into_iter()
+			.filter(|i| i.is_oper_up() && !i.is_loopback())
+			.find_map(|i| match i.addr {
+				if_addrs::IfAddr::V4(v4) => Some(IpAddr::V4(v4.ip)),
+				if_addrs::IfAddr::V6(_) => None,
+			})
+	})
+}
+
 /// `advertised_ip` using the host's primary local address when `bind` is unspecified.
 pub fn discover_advertised_ip(bind: IpAddr) -> IpAddr {
-	advertised_ip(bind, local_ip().ok())
+	advertised_ip(bind, primary_ipv4())
 }
 
 const DEFAULT_FRIENDLY_NAME: &str = "Spritz Media Server";
@@ -1017,6 +1046,16 @@ mod tests {
 			advertised_ip("0.0.0.0".parse().unwrap(), Some(discovered)),
 			discovered
 		);
+	}
+
+	#[test]
+	fn primary_ipv4_is_a_usable_ipv4_address() {
+		// The machine may have no network at all; when it has one, the answer
+		// must be an address clients can reach.
+		if let Some(ip) = primary_ipv4() {
+			assert!(ip.is_ipv4());
+			assert!(!ip.is_loopback() && !ip.is_unspecified());
+		}
 	}
 
 	#[test]
