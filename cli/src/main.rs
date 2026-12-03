@@ -53,9 +53,15 @@ async fn main() -> anyhow::Result<()> {
 		}
 	}
 
-	if let Err(e) =
-		api::start_server(cli.port, cli.bind, &cli.name, folders, cli.allow_remote).await
-	{
+	let options = api::ServeOptions {
+		port: cli.port,
+		bind: cli.bind,
+		name: cli.name,
+		folders,
+		allow_remote: cli.allow_remote,
+		watch: false,
+	};
+	if let Err(e) = api::start_server(options).await {
 		tracing::error!("Server error: {e}");
 		std::process::exit(1);
 	}
