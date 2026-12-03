@@ -642,7 +642,9 @@ fn item_xml(
 		config.media_subs.get(index).map_or(&[][..], Vec::as_slice),
 	);
 	let art = if config.media_has_art.get(index).copied().unwrap_or(false) {
-		format!("\n    <upnp:albumArtURI>http://{public_base}/art/{index}</upnp:albumArtURI>")
+		format!(
+			"\n    <upnp:albumArtURI>http://{public_base}/art/{dir_idx}/{url_path}</upnp:albumArtURI>"
+		)
 	} else {
 		String::new()
 	};
@@ -891,7 +893,7 @@ mod tests {
 			"unprobeable mp4 must not claim H.264: {xml}"
 		);
 		assert!(!xml.contains("resolution="), "{xml}");
-		assert!(xml.contains("/art/0"), "{xml}");
+		assert!(xml.contains("/art/0/clip.mp4"), "{xml}");
 	}
 
 	#[test]

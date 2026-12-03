@@ -188,7 +188,7 @@ pub async fn start_server(
 	let app = Router::new()
 		.route("/spritz", get(generate_m3u))
 		.route("/health", get(|| async { "ok" }))
-		.route("/art/{idx}", get(serve_art).head(serve_art))
+		.route("/art/{idx}/{*path}", get(serve_art).head(serve_art))
 		.merge(media_routes)
 		.merge(dlna::router(Arc::clone(&dlna_config)))
 		.merge(identity::router(
@@ -690,7 +690,7 @@ pub async fn serve_media(
 	State(state): State<Arc<AppState>>,
 	req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
-	let Some((idx, relative)) = media_request(req.uri().path()) else {
+	let Some((idx, relative)) = slot_request("/m/", req.uri().path()) else {
 		return StatusCode::NOT_FOUND.into_response();
 	};
 	let Some(root) = state.media_dirs.get(idx).cloned() else {
@@ -706,8 +706,9 @@ pub async fn serve_media(
 	serve_opened(file, mime, req).await
 }
 
-fn media_request(uri_path: &str) -> Option<(usize, PathBuf)> {
-	let rest = uri_path.strip_prefix("/m/")?;
+/// The slot index and decoded relative path of a `{prefix}{idx}/{path}` request.
+fn slot_request(prefix: &str, uri_path: &str) -> Option<(usize, PathBuf)> {
+	let rest = uri_path.strip_prefix(prefix)?;
 	let (idx, tail) = rest.split_once('/')?;
 	if idx.is_empty() || tail.is_empty() {
 		return None;
@@ -716,22 +717,28 @@ fn media_request(uri_path: &str) -> Option<(usize, PathBuf)> {
 	Some((idx, decode_rel_path(tail)?))
 }
 
-/// Album art handler for `GET|HEAD /art/{idx}`.
+/// Album art handler for `GET|HEAD /art/{idx}/{path}`: the sidecar cover of
+/// the media file at `path` in root `idx`. Addressed by path, like media, so
+/// an art URL a client cached keeps pointing at the same file's art when the
+/// library changes.
 pub async fn serve_art(
-	axum::extract::Path(idx): axum::extract::Path<usize>,
 	State(state): State<Arc<AppState>>,
 	req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
-	let Some(media) = state.media_files.get(idx).cloned() else {
+	let Some((idx, relative)) = slot_request("/art/", req.uri().path()) else {
 		return StatusCode::NOT_FOUND.into_response();
 	};
-	let roots = state.media_dirs.clone();
+	let Some(root) = state.media_dirs.get(idx).cloned() else {
+		return StatusCode::NOT_FOUND.into_response();
+	};
 	let opened = tokio::task::spawn_blocking(move || {
+		let media = spritz_core::safe_media_path(&root, &relative)?;
+		let ext = media.extension().and_then(|e| e.to_str())?;
+		if !spritz_core::is_indexed_media(ext) {
+			return None;
+		}
 		let art = album_art_sidecar(&media)?;
-		roots.iter().find_map(|root| {
-			let relative = art.strip_prefix(root).ok()?;
-			open_media_file(root, relative)
-		})
+		open_media_file(&root, art.strip_prefix(&root).ok()?)
 	})
 	.await
 	.ok()
@@ -1188,13 +1195,68 @@ mod tests {
 		assert_eq!(&body[..], b"xyz");
 	}
 
+	fn art_app(root: &Path) -> Router {
+		let mut media_files = spritz_core::find_media(root).unwrap();
+		sort_media_paths(&mut media_files);
+		let state = Arc::new(AppState {
+			media_dirs: vec![root.to_path_buf()],
+			media_files,
+		});
+		Router::new()
+			.route("/art/{idx}/{*path}", get(serve_art).head(serve_art))
+			.with_state(state)
+	}
+
+	async fn get_status_and_body(app: Router, uri: &str) -> (StatusCode, Vec<u8>) {
+		use tower::ServiceExt;
+		let req = axum::http::Request::builder()
+			.uri(uri)
+			.body(axum::body::Body::empty())
+			.unwrap();
+		let res = app.oneshot(req).await.unwrap();
+		let status = res.status();
+		let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+		(status, body.to_vec())
+	}
+
+	#[tokio::test]
+	async fn serve_art_finds_the_cover_by_media_path() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::write(tmp.path().join("Film Night.mp4"), b"film").unwrap();
+		std::fs::write(tmp.path().join("Film Night.jpg"), b"cover").unwrap();
+		let (status, body) =
+			get_status_and_body(art_app(tmp.path()), "/art/0/Film%20Night.mp4").await;
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(body, b"cover");
+	}
+
+	#[tokio::test]
+	async fn serve_art_rejects_traversal() {
+		let tmp = tempfile::tempdir().unwrap();
+		let inner = tmp.path().join("inner");
+		std::fs::create_dir(&inner).unwrap();
+		std::fs::write(tmp.path().join("x.mp4"), b"film").unwrap();
+		std::fs::write(tmp.path().join("x.jpg"), b"cover").unwrap();
+		let (status, _) = get_status_and_body(art_app(&inner), "/art/0/..%2Fx.mp4").await;
+		assert_eq!(status, StatusCode::NOT_FOUND);
+	}
+
+	#[tokio::test]
+	async fn serve_art_by_index_is_gone() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::write(tmp.path().join("a.mp4"), b"film").unwrap();
+		std::fs::write(tmp.path().join("a.jpg"), b"cover").unwrap();
+		let (status, _) = get_status_and_body(art_app(tmp.path()), "/art/0").await;
+		assert_eq!(status, StatusCode::NOT_FOUND);
+	}
+
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn serve_media_accepts_a_non_utf8_percent_encoding() {
 		use std::os::unix::ffi::OsStrExt;
 		use tower::ServiceExt;
 
-		let (idx, relative) = media_request("/m/0/%FF.mp4").unwrap();
+		let (idx, relative) = slot_request("/m/", "/m/0/%FF.mp4").unwrap();
 		assert_eq!(idx, 0);
 		assert_eq!(
 			relative.as_os_str().as_bytes(),
