@@ -300,3 +300,46 @@ async fn background_probe_survives_a_concurrent_reload() {
 	})
 	.await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reload_hook_may_start_another_reload() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	let tmp = tempfile::tempdir().unwrap();
+	put(&tmp.path().join("one.mp4"), b"1");
+	let folders = [spec(tmp.path())];
+	let live = live(&folders);
+	let me = Arc::downgrade(&live);
+	let first = AtomicBool::new(true);
+	live.set_on_reload(move |_| {
+		if first.swap(false, Ordering::SeqCst)
+			&& let Some(live) = me.upgrade()
+		{
+			live.reload_roots(&[]).unwrap();
+		}
+	});
+
+	let (done, finished) = std::sync::mpsc::channel();
+	let reloader = Arc::clone(&live);
+	// A plain thread, so a deadlock fails the test instead of hanging the runtime.
+	std::thread::spawn(move || {
+		let _ = reloader.reload(&folders);
+		let _ = done.send(());
+	});
+	assert!(
+		finished.recv_timeout(Duration::from_secs(5)).is_ok(),
+		"a reload from the hook deadlocked"
+	);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_makes_reloads_fail_fast_and_keeps_the_library() {
+	let tmp = tempfile::tempdir().unwrap();
+	put(&tmp.path().join("one.mp4"), b"1");
+	let folders = [spec(tmp.path())];
+	let live = live(&folders);
+	live.cancel();
+	put(&tmp.path().join("two.mp4"), b"2");
+	assert!(live.reload(&[dirty(tmp.path())]).is_err());
+	assert_eq!(live.counts().0, 1, "the previous library stays live");
+	assert_eq!(get(&live, "/m/0/one.mp4").await.1, b"1");
+}

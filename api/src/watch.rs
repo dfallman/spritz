@@ -8,7 +8,7 @@
 
 use crate::live::LiveLibrary;
 use notify::{EventKind, RecursiveMode, Watcher};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -109,10 +109,14 @@ pub fn dirty_root(path: &Path, kind: &EventKind, roots: &[PathBuf]) -> Option<Pa
 	counts(path, kind).then_some(root)
 }
 
-/// The watchers and the task that turns their events into reloads. Dropping
-/// it stops both.
+/// How often a root that went away is looked for again.
+const REARM_INTERVAL: Duration = Duration::from_secs(2);
+
+type Tx = tokio::sync::mpsc::UnboundedSender<notify::Event>;
+
+/// The task that watches the roots and turns their events into reloads.
+/// Dropping it stops watching.
 pub struct WatchGuard {
-	_watchers: Vec<Box<dyn Watcher + Send>>,
 	task: tokio::task::JoinHandle<()>,
 }
 
@@ -131,37 +135,38 @@ impl Drop for WatchGuard {
 
 /// Watch `roots` (canonical paths) and reload `live` as they change. Must be
 /// called inside a Tokio runtime. A root that cannot be watched natively is
-/// polled every [`POLL_INTERVAL`] instead, with a warning.
+/// polled every [`POLL_INTERVAL`] instead, with a warning. A root that goes
+/// away (deleted, unmounted) is watched again once it is back.
 pub fn spawn(live: Arc<LiveLibrary>, roots: Vec<PathBuf>) -> WatchGuard {
 	let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<notify::Event>();
-	let mut watchers: Vec<Box<dyn Watcher + Send>> = Vec::new();
+	let mut watchers = HashMap::new();
 	for root in &roots {
-		match watch_natively(root, tx.clone()) {
-			Ok(w) => watchers.push(w),
-			Err(e) => {
-				println!(
-					"Can't watch {} for changes ({e}); checking it every {} s instead. On Linux, raising fs.inotify.max_user_watches usually fixes this.",
-					root.display(),
-					POLL_INTERVAL.as_secs()
-				);
-				match poll(root, tx.clone()) {
-					Ok(w) => watchers.push(w),
-					Err(e) => tracing::warn!("cannot poll {}: {e}", root.display()),
-				}
-			}
+		if let Some(w) = arm(root, &tx) {
+			watchers.insert(root.clone(), w);
 		}
 	}
-	drop(tx);
-	let task = tokio::spawn(run(live, roots, rx));
-	WatchGuard {
-		_watchers: watchers,
-		task,
+	let task = tokio::spawn(run(live, roots, watchers, tx, rx));
+	WatchGuard { task }
+}
+
+/// Watch `root` natively, or poll it if that fails.
+fn arm(root: &Path, tx: &Tx) -> Option<Box<dyn Watcher + Send>> {
+	match watch_natively(root, tx.clone()) {
+		Ok(w) => Some(w),
+		Err(e) => {
+			println!(
+				"Can't watch {} for changes ({e}); checking it every {} s instead. On Linux, raising fs.inotify.max_user_watches usually fixes this.",
+				root.display(),
+				POLL_INTERVAL.as_secs()
+			);
+			poll(root, tx.clone())
+				.map_err(|e| tracing::warn!("cannot poll {}: {e}", root.display()))
+				.ok()
+		}
 	}
 }
 
-fn handler(
-	tx: tokio::sync::mpsc::UnboundedSender<notify::Event>,
-) -> impl FnMut(notify::Result<notify::Event>) + Send + 'static {
+fn handler(tx: Tx) -> impl FnMut(notify::Result<notify::Event>) + Send + 'static {
 	move |event| match event {
 		Ok(event) => {
 			let _ = tx.send(event);
@@ -170,35 +175,49 @@ fn handler(
 	}
 }
 
-fn watch_natively(
-	root: &Path,
-	tx: tokio::sync::mpsc::UnboundedSender<notify::Event>,
-) -> notify::Result<Box<dyn Watcher + Send>> {
+fn watch_natively(root: &Path, tx: Tx) -> notify::Result<Box<dyn Watcher + Send>> {
 	let mut watcher = notify::recommended_watcher(handler(tx))?;
 	watcher.watch(root, RecursiveMode::Recursive)?;
 	Ok(Box::new(watcher))
 }
 
-fn poll(
-	root: &Path,
-	tx: tokio::sync::mpsc::UnboundedSender<notify::Event>,
-) -> notify::Result<Box<dyn Watcher + Send>> {
+fn poll(root: &Path, tx: Tx) -> notify::Result<Box<dyn Watcher + Send>> {
 	let config = notify::Config::default().with_poll_interval(POLL_INTERVAL);
 	let mut watcher = notify::PollWatcher::new(handler(tx), config)?;
 	watcher.watch(root, RecursiveMode::Recursive)?;
 	Ok(Box::new(watcher))
 }
 
+/// The root itself was removed or renamed: its watch is gone (inotify
+/// drops it) until the root is back.
+fn root_went_away(path: &Path, kind: &EventKind, roots: &[PathBuf]) -> Option<PathBuf> {
+	use notify::event::ModifyKind;
+	let gone = matches!(
+		kind,
+		EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+	);
+	(gone && !path.is_dir())
+		.then(|| roots.iter().find(|r| r.as_path() == path).cloned())
+		.flatten()
+}
+
 async fn run(
 	live: Arc<LiveLibrary>,
 	roots: Vec<PathBuf>,
+	mut watchers: HashMap<PathBuf, Box<dyn Watcher + Send>>,
+	tx: Tx,
 	mut rx: tokio::sync::mpsc::UnboundedReceiver<notify::Event>,
 ) {
 	let mut debounce = Debounce::new(QUIET, CEILING);
+	let mut lost: BTreeSet<PathBuf> = BTreeSet::new();
 	loop {
-		let wait = match debounce.deadline() {
-			Some(at) => tokio::time::sleep_until(at.into()),
-			None => tokio::time::sleep(Duration::from_secs(3600)),
+		let wait = match (debounce.deadline(), lost.is_empty()) {
+			(Some(at), true) => tokio::time::sleep_until(at.into()),
+			(Some(at), false) => {
+				tokio::time::sleep_until(at.min(Instant::now() + REARM_INTERVAL).into())
+			}
+			(None, false) => tokio::time::sleep(REARM_INTERVAL),
+			(None, true) => tokio::time::sleep(Duration::from_secs(3600)),
 		};
 		tokio::select! {
 			event = rx.recv() => {
@@ -213,9 +232,21 @@ async fn run(
 					if let Some(root) = dirty_root(path, &event.kind, &roots) {
 						debounce.note(root, now);
 					}
+					if let Some(root) = root_went_away(path, &event.kind, &roots) {
+						watchers.remove(&root);
+						lost.insert(root);
+					}
 				}
 			}
 			() = wait => {}
+		}
+		let back: Vec<PathBuf> = lost.iter().filter(|r| r.is_dir()).cloned().collect();
+		for root in back {
+			if let Some(w) = arm(&root, &tx) {
+				watchers.insert(root.clone(), w);
+				lost.remove(&root);
+				debounce.note(root, Instant::now());
+			}
 		}
 		if let Some(due) = debounce.take_due(Instant::now()) {
 			let live = Arc::clone(&live);
@@ -321,6 +352,25 @@ mod tests {
 			Some(PathBuf::from("/a"))
 		);
 		assert_eq!(dirty_root(Path::new("/a/x.txt"), &create, &roots), None);
+	}
+
+	#[test]
+	fn only_the_removal_of_a_root_itself_loses_its_watch() {
+		let roots = vec![PathBuf::from("/no/such/root")];
+		let remove = EventKind::Remove(notify::event::RemoveKind::Folder);
+		let create = EventKind::Create(CreateKind::Folder);
+		assert_eq!(
+			root_went_away(Path::new("/no/such/root"), &remove, &roots),
+			Some(PathBuf::from("/no/such/root"))
+		);
+		assert_eq!(
+			root_went_away(Path::new("/no/such/root"), &create, &roots),
+			None
+		);
+		assert_eq!(
+			root_went_away(Path::new("/no/such/root/sub"), &remove, &roots),
+			None
+		);
 	}
 
 	#[test]

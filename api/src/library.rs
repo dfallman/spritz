@@ -155,6 +155,8 @@ struct Slot {
 #[derive(Debug, Default)]
 pub struct Library {
 	slots: Vec<Slot>,
+	/// Where each served file's entry is: (slot, entry). Rebuilt on commit.
+	index: HashMap<PathBuf, (usize, usize)>,
 }
 
 /// A reload in three steps, so the slow middle one (scanning) can run
@@ -318,6 +320,7 @@ impl Library {
 				slot.settle_at = None;
 			}
 		}
+		self.reindex();
 	}
 
 	pub fn media_dirs(&self) -> Vec<PathBuf> {
@@ -355,6 +358,21 @@ impl Library {
 			.collect()
 	}
 
+	fn reindex(&mut self) {
+		self.index = self
+			.slots
+			.iter()
+			.enumerate()
+			.filter(|(_, s)| s.enabled)
+			.flat_map(|(si, s)| {
+				s.entries
+					.iter()
+					.enumerate()
+					.map(move |(ei, e)| (e.path.clone(), (si, ei)))
+			})
+			.collect();
+	}
+
 	/// Path, size, and modification time of every served file that is not
 	/// probed yet (scanned with [`Probe::Later`]).
 	pub fn unprobed(&self) -> Vec<(PathBuf, u64, Option<SystemTime>)> {
@@ -374,11 +392,9 @@ impl Library {
 		info: spritz_core::MediaInfo,
 	) -> bool {
 		let entry = self
-			.slots
-			.iter_mut()
-			.filter(|s| s.enabled)
-			.flat_map(|s| s.entries.iter_mut())
-			.find(|e| e.path == path);
+			.index
+			.get(path)
+			.and_then(|&(si, ei)| self.slots.get_mut(si)?.entries.get_mut(ei));
 		match entry {
 			Some(e) if e.size == size && e.modified == modified => {
 				e.set_probe(info);
@@ -561,6 +577,8 @@ fn scan(
 		}
 	};
 	let subs = spritz_core::sidecar_subtitles(&files);
+	// One listing per folder, so a cover added beside an unchanged file shows.
+	let art = spritz_core::album_art_flags(&files);
 	let mut previous: HashMap<PathBuf, Entry> =
 		previous.into_iter().map(|e| (e.path.clone(), e)).collect();
 
@@ -568,7 +586,8 @@ fn scan(
 	// Indices into `entries` of new or changed files, to describe and probe.
 	let mut fresh = Vec::new();
 	let mut settle_at: Option<SystemTime> = None;
-	for (path, subs) in files.into_iter().zip(subs) {
+	for ((path, subs), has_art) in files.into_iter().zip(subs).zip(art) {
+		let has_art = has_art || spritz_core::has_embedded_art(&path);
 		if cancel.load(Ordering::Relaxed) {
 			return Err(Cancelled);
 		}
@@ -582,23 +601,32 @@ fn scan(
 			&& e.modified == modified
 		{
 			e.subs = subs;
+			e.has_art = has_art;
 			entries.push(e);
 			continue;
 		}
-		if unsettled(modified, now) {
+		// The clock moves on during a long walk: a file written after `now`
+		// was read must not pass for one from the future.
+		if unsettled(modified, now.map(|n| n.max(SystemTime::now()))) {
 			if let Some(ready) = modified.map(|m| m + SETTLE) {
 				settle_at = Some(settle_at.map_or(ready, |s| s.min(ready)));
 			}
 			if let Some(mut e) = old {
 				e.subs = subs;
+				e.has_art = has_art;
 				entries.push(e);
 			}
 			continue;
 		}
 		fresh.push(entries.len());
-		entries.push(Entry::new(path, size, modified, subs));
+		let mut e = Entry::new(path, size, modified, subs);
+		e.has_art = has_art;
+		entries.push(e);
 	}
 
+	if probe == Probe::Later || fresh.is_empty() {
+		return Ok(Scanned { entries, settle_at });
+	}
 	let stopped = AtomicBool::new(false);
 	for_each_parallel(&mut entries, |i, e| {
 		if stopped.load(Ordering::Relaxed) {
@@ -608,9 +636,7 @@ fn scan(
 			stopped.store(true, Ordering::Relaxed);
 			return;
 		}
-		e.has_art = spritz_core::album_art_sidecar(&e.path).is_some()
-			|| spritz_core::has_embedded_art(&e.path);
-		if probe == Probe::Now && fresh.binary_search(&i).is_ok() {
+		if fresh.binary_search(&i).is_ok() {
 			let info = spritz_core::probe_media(&e.path);
 			e.set_probe(info);
 		}
@@ -792,6 +818,74 @@ mod tests {
 
 		scan_at(&mut lib, &[dirty(tmp.path())], m + Duration::from_secs(11));
 		assert_eq!(lib.files()[0].size, 3);
+	}
+
+	#[test]
+	fn a_file_written_after_the_scan_began_is_held_back() {
+		let tmp = tempfile::tempdir().unwrap();
+		let path = tmp.path().join("film.mkv");
+		fs::write(&path, b"x").unwrap();
+		let m = mtime(&path);
+		let mut lib = Library::new();
+		// The scan's clock was read before the walk reached this file.
+		scan_at(&mut lib, &[spec(tmp.path())], m - Duration::from_secs(5));
+		assert_eq!(lib.media_count(), 0, "still being written");
+	}
+
+	#[test]
+	fn a_cover_added_beside_an_unchanged_file_shows() {
+		let tmp = tempfile::tempdir().unwrap();
+		fs::write(tmp.path().join("Film.mkv"), b"x").unwrap();
+		let mut lib = Library::new();
+		lib.apply(&[spec(tmp.path())]);
+		assert_eq!(
+			lib.build_config(&identity(), EventHub::default())
+				.media_has_art,
+			vec![false]
+		);
+		fs::write(tmp.path().join("cover.jpg"), b"x").unwrap();
+		lib.apply(&[dirty(tmp.path())]);
+		assert_eq!(
+			lib.build_config(&identity(), EventHub::default())
+				.media_has_art,
+			vec![true]
+		);
+	}
+
+	#[test]
+	fn recording_probes_for_a_large_library_is_fast() {
+		let root = PathBuf::from("/library");
+		let entries: Vec<Entry> = (0..20_000)
+			.map(|i| {
+				Entry::new(
+					root.join(format!("shows/season {}/episode {i:05}.mkv", i / 100)),
+					1,
+					None,
+					Vec::new(),
+				)
+			})
+			.collect();
+		let mut lib = Library {
+			slots: vec![Slot {
+				path: root,
+				enabled: true,
+				scanned: true,
+				entries,
+				settle_at: None,
+			}],
+			..Library::default()
+		};
+		lib.reindex();
+		let pending = lib.unprobed();
+		let start = std::time::Instant::now();
+		for (path, size, modified) in pending {
+			assert!(lib.record_probe(&path, size, modified, marker()));
+		}
+		assert!(
+			start.elapsed() < Duration::from_secs(1),
+			"took {:?}",
+			start.elapsed()
+		);
 	}
 
 	#[test]

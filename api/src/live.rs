@@ -133,8 +133,45 @@ impl LiveLibrary {
 	/// `SystemUpdateID` goes up and subscribers get a NOTIFY, after the swap.
 	/// After [`cancel`](Self::cancel) it returns `Cancelled` and the previous
 	/// library stays live.
+	///
+	/// The hook set with [`set_on_reload`](Self::set_on_reload) runs after
+	/// the reload has finished, so it may start another one.
 	pub fn reload(&self, folders: &[FolderSpec]) -> Result<ReloadOutcome, Cancelled> {
-		let _one_at_a_time = lock(&self.reloading);
+		let one_at_a_time = lock(&self.reloading);
+		let outcome = self.reload_locked(folders)?;
+		drop(one_at_a_time);
+		self.after_reload(&outcome);
+		Ok(outcome)
+	}
+
+	/// Reload the folders of the last reload, rescanning `roots`. Reads them
+	/// once no other reload runs, so it never brings back a folder a newer
+	/// reload removed.
+	pub fn reload_roots(&self, roots: &[PathBuf]) -> Result<ReloadOutcome, Cancelled> {
+		let one_at_a_time = lock(&self.reloading);
+		let folders: Vec<FolderSpec> = lock(&self.folders)
+			.iter()
+			.map(|f| FolderSpec {
+				path: f.path.clone(),
+				dirty: roots.contains(&f.path)
+					|| f.path.canonicalize().is_ok_and(|c| roots.contains(&c)),
+			})
+			.collect();
+		let outcome = self.reload_locked(&folders)?;
+		drop(one_at_a_time);
+		self.after_reload(&outcome);
+		Ok(outcome)
+	}
+
+	fn after_reload(&self, outcome: &ReloadOutcome) {
+		let hook = lock(&self.on_reload).clone();
+		if let Some(hook) = hook {
+			hook(outcome);
+		}
+	}
+
+	/// A reload, with `reloading` held by the caller.
+	fn reload_locked(&self, folders: &[FolderSpec]) -> Result<ReloadOutcome, Cancelled> {
 		*lock(&self.folders) = clean(folders);
 		let mut plan = lock(&self.library).plan(folders);
 		plan.scan(
@@ -168,24 +205,7 @@ impl LiveLibrary {
 		if let Some((at, roots)) = settle {
 			self.schedule_settle(at, roots);
 		}
-		let hook = lock(&self.on_reload).clone();
-		if let Some(hook) = hook {
-			hook(&outcome);
-		}
 		Ok(outcome)
-	}
-
-	/// Reload the folders of the last reload, rescanning `roots`.
-	pub fn reload_roots(&self, roots: &[PathBuf]) -> Result<ReloadOutcome, Cancelled> {
-		let folders: Vec<FolderSpec> = lock(&self.folders)
-			.iter()
-			.map(|f| FolderSpec {
-				path: f.path.clone(),
-				dirty: roots.contains(&f.path)
-					|| f.path.canonicalize().is_ok_and(|c| roots.contains(&c)),
-			})
-			.collect();
-		self.reload(&folders)
 	}
 
 	/// Stop any scan in progress and make later reloads return `Cancelled`.

@@ -122,3 +122,19 @@ async fn watch_survives_root_removal() {
 	.await;
 	assert!(w.guard.is_running());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_root_that_comes_back_is_watched_again() {
+	let w = watched().await;
+	fs::remove_dir_all(&w.root).unwrap();
+	tokio::time::sleep(api::watch::QUIET + Duration::from_secs(1)).await;
+
+	fs::create_dir(&w.root).unwrap();
+	let path = w.root.join("back.mp4");
+	fs::write(&path, b"x").unwrap();
+	age(&path);
+	wait_for("back.mp4", Duration::from_secs(15), || {
+		w.live.counts().0 == 1
+	})
+	.await;
+}

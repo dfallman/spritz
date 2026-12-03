@@ -260,6 +260,8 @@ pub async fn start_server(opts: ServeOptions) -> anyhow::Result<()> {
 			None
 		}
 	};
+	// Stop any rescan or background probe, so quitting never waits for one.
+	live.cancel();
 	check_task.abort();
 	report_task.abort();
 	drop(watcher);
