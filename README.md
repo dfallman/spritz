@@ -42,6 +42,7 @@ DLNA clients (including most modern TVs, Apple TV (via Infuse or VLC), PS5, Xbox
 - Advertises sidecar subtitles (`.srt` / `.vtt` / `.ass` / `.ssa`) next to matching media files, including language-tagged ones (`Movie.en.srt`, `Movie.sv.forced.srt`)
 - Advertises duration, resolution, honest DLNA profile names (from the file, not the extension), and sidecar album art (`cover.jpg` / matching stem)
 - Exposes an M3U playlist at `/spritz` for VLC, Infuse, and similar players
+- With `--watch`, keeps the library current as files are added, removed, or renamed, without interrupting playback
 - Sends `ssdp:byebye` on Ctrl+C so clients drop it immediately
 
 # Why Spritz?
@@ -59,7 +60,7 @@ No config files, no database, no indexing and reindexing jobs, and no background
 
 Hence, Spritz isn't so much a replacement for other media servers; it sits alongside them. Spritz is built for ad hoc sharing, as in folders you don't serve every day. That said, Spritz also works as a no-nonsense alternative to the heavier media servers above. Point it at your NAS's media folder, leave it running, and it does its thing.
 
-**Note:** Spritz reads the file tree at startup and doesn't watch it for changes. Hence, if you add files to a share, restart Spritz to rebuild its index. Or, let watchexec do it for you: `watchexec -r -- spritz`. With watchexec, the app restarts and rebuilds its index when it detects change to the shared folder(s). Note however that any active streams are shut down as well, so depending on your use case relying on watchexec might or might not be desirable.  
+**Note:** By default, Spritz reads the file tree once, at startup, so files you add later show up after a restart. To keep the library current instead, run `spritz --watch`: Spritz then watches the shared folders and updates its library in the background, without interrupting anything that's playing. See [Watching folders](#watching-folders).
 
 # Install
 
@@ -106,6 +107,8 @@ Options:
   -n, --name <NAME>  Friendly name shown to DLNA clients [default: "Spritz Media Server"]
       --allow-remote Also answer devices outside the local network. There is no password:
                      anyone who can reach this computer can browse and stream the folders
+      --watch        Watch the folders and update the library when files change, without
+                     interrupting playback
   -h, --help         Print help
   -V, --version      Print version
 ```
@@ -133,7 +136,19 @@ spritz --port 9000 /media/videos
 
 # Bind a specific interface and set the name TVs display
 spritz --bind 192.168.1.10 --name "Living Room" /media/videos
+
+# Keep the library current while files are added, say to a downloads folder
+spritz --watch ~/Downloads
 ```
+
+## Watching folders
+
+With `--watch`, Spritz updates its library when files in the shared folders are added, removed, or renamed, including subtitles and covers. Streams that are playing keep playing, and TVs that follow library changes refresh their lists.
+
+- Changes are picked up once the folders have been quiet for 3 seconds, or at most 30 seconds after the first change, so a folder that is written to all the time still updates.
+- A file that is still being written (for example a download saved under its final name) appears once it has been left alone for 10 seconds, so a TV never starts a half-written film. Files with temporary names, like `film.mkv.part`, appear when they are renamed.
+- If a folder can't be watched, Spritz says so and checks it every 30 seconds instead. On Linux this usually means the inotify limit is reached; raise `fs.inotify.max_user_watches` to fix it.
+- On Linux, changes made to a network share (NFS, SMB) by another computer aren't reported to Spritz. Restart Spritz to pick those up.
 
 # Connecting a client
 

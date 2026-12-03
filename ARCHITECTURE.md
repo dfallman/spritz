@@ -22,6 +22,14 @@ A `SUBSCRIBE` to an event URL is answered with a SID and an immediate HTTP `NOTI
 
 Each source directory is mounted at `/m/{index}/` and served over HTTP with range support via `tower-http`'s `ServeFile`. Requests that leave the tree, follow a symlink, or use an unknown extension return 404. Sidecar subtitles are reachable like media (any `.srt`, `.vtt`, `.ass`, or `.ssa` inside a source directory) so clients can fetch the extra `<res>` URLs. Album art is served at `/art/{root}/{path}` (the media file's root and path) from `cover.jpg` / `folder.jpg` / a same-stem image next to the file.
 
+## Library and reloads
+
+The library (`api::library`) is a table of slots, one per shared folder. Slots are append-only, so `/m/{slot}/` and `/art/{slot}/` URLs stay valid for the life of the server; a folder that is no longer shared keeps its slot, disabled and answering 404. A scan runs in three steps (plan, scan, commit) so the slow middle one runs without holding the library. A rescan reuses the entry of a file whose size and modification time are unchanged, so only new or changed files are opened and probed. A new or changed file modified less than 10 s ago is held back as still being written (a changed one keeps its previous entry), and a follow-up reload picks it up once it has settled.
+
+`api::live::LiveLibrary` serves the library through a router that is swapped atomically on reload: each request clones the current router, so a stream in progress keeps the library it started with. When a reload changes the served files or their subtitles, `SystemUpdateID` goes up and ContentDirectory subscribers get a NOTIFY, after the swap. At startup the CLI serves before probing and fills in durations and resolutions in the background.
+
+With `--watch`, `api::watch` turns filesystem events (through the `notify` crate) into reloads of the roots they happened in: after 3 s of quiet, or at most 30 s after the first event, never two at once. Only media, subtitle, cover, folder, removal, and rename events count. A root that cannot be watched natively is polled every 30 s.
+
 ## Spritz protocol
 
 Spritz players use a small protocol of their own next to DLNA, for networks where SSDP multicast does not get through. [PROTOCOL.md](PROTOCOL.md) is the full description; this is where each part lives.
