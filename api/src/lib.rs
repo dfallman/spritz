@@ -25,6 +25,7 @@ pub mod netcheck;
 pub mod peers;
 pub mod report;
 pub mod track;
+pub mod watch;
 
 /// Shared HTTP state for the media, art, and M3U handlers.
 #[derive(Clone)]
@@ -55,7 +56,7 @@ pub async fn start_server(opts: ServeOptions) -> anyhow::Result<()> {
 		name,
 		folders,
 		allow_remote,
-		watch: _,
+		watch,
 	} = opts;
 	let media_dirs = unique_canonical_roots(&folders);
 	if media_dirs.is_empty() {
@@ -207,6 +208,16 @@ pub async fn start_server(opts: ServeOptions) -> anyhow::Result<()> {
 	};
 	// Players the firewall hides from SSDP still show up here: mDNSResponder
 	// is exempt from it. Failure only logs.
+	live.set_on_reload(|o| {
+		if o.changed {
+			println!("{}", library_updated_line(o));
+		}
+	});
+	let watcher = watch.then(|| {
+		println!("Watching for changes");
+		watch::spawn(Arc::clone(&live), media_dirs.clone())
+	});
+
 	let players = bonjour::browse_players(clients.clone())
 		.map_err(|e| tracing::warn!("Bonjour browse: {e}"))
 		.ok();
@@ -251,6 +262,7 @@ pub async fn start_server(opts: ServeOptions) -> anyhow::Result<()> {
 	};
 	check_task.abort();
 	report_task.abort();
+	drop(watcher);
 	drop(players);
 	drop(bonjour);
 	if let Some(result) = serve_result {
@@ -268,6 +280,15 @@ pub async fn serve_http(listener: tokio::net::TcpListener, app: Router) -> std::
 		app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
 	)
 	.await
+}
+
+/// The line printed when a reload changes the served files.
+fn library_updated_line(o: &live::ReloadOutcome) -> String {
+	let files = if o.media_count == 1 { "file" } else { "files" };
+	format!(
+		"Library updated: {} added, {} removed ({} {files})",
+		o.added, o.removed, o.media_count
+	)
 }
 
 /// HTTP listener plus which IP families it actually accepts.
@@ -905,6 +926,30 @@ mod tests {
 		assert_eq!(bound_addresses("fe80::1".parse().unwrap()), Some(vec![]));
 		assert_eq!(bound_addresses("0.0.0.0".parse().unwrap()), None);
 		assert_eq!(bound_addresses("::".parse().unwrap()), None);
+	}
+
+	#[test]
+	fn library_updated_line_counts_files() {
+		let o = live::ReloadOutcome {
+			changed: true,
+			added: 2,
+			removed: 1,
+			media_count: 148,
+			folder_count: 1,
+		};
+		assert_eq!(
+			library_updated_line(&o),
+			"Library updated: 2 added, 1 removed (148 files)"
+		);
+		let one = live::ReloadOutcome {
+			media_count: 1,
+			added: 1,
+			..o
+		};
+		assert_eq!(
+			library_updated_line(&one),
+			"Library updated: 1 added, 1 removed (1 file)"
+		);
 	}
 
 	#[test]

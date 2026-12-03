@@ -27,6 +27,11 @@ struct Cli {
 	/// anyone who can reach this computer can browse and stream the folders.
 	#[arg(long)]
 	allow_remote: bool,
+
+	/// Watch the folders and update the library when files change, without
+	/// interrupting playback
+	#[arg(long)]
+	watch: bool,
 }
 
 #[tokio::main]
@@ -59,7 +64,7 @@ async fn main() -> anyhow::Result<()> {
 		name: cli.name,
 		folders,
 		allow_remote: cli.allow_remote,
-		watch: false,
+		watch: cli.watch,
 	};
 	if let Err(e) = api::start_server(options).await {
 		tracing::error!("Server error: {e}");
