@@ -1,7 +1,7 @@
 [package]
 name = "dlna"
 version.workspace = true
-edition = "2024"
+edition.workspace = true
 description = "DLNA/UPnP AV server implementation (SSDP, ContentDirectory, ConnectionManager) for Spritz."
 license.workspace = true
 repository.workspace = true
