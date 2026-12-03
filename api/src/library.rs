@@ -95,17 +95,35 @@ impl Entry {
 	}
 
 	fn set_probe(&mut self, info: spritz_core::MediaInfo) {
-		let ext = self.path.extension().and_then(|e| e.to_str()).unwrap_or("");
-		self.duration = info
-			.duration
-			.map(spritz_core::format_dlna_duration)
-			.unwrap_or_default();
-		self.resolution = info.resolution_attr().unwrap_or_default();
-		self.pn = spritz_core::dlna_org_pn_for(ext, &info)
-			.unwrap_or("")
-			.to_string();
+		let fields = ProbeFields::of(&self.path, &info);
+		self.duration = fields.duration;
+		self.resolution = fields.resolution;
+		self.pn = fields.pn;
 		self.info = info;
 		self.probed = true;
+	}
+}
+
+/// The DIDL strings a probe yields, as `dlna::ProbeCache` holds them.
+pub(crate) struct ProbeFields {
+	pub(crate) duration: String,
+	pub(crate) resolution: String,
+	pub(crate) pn: String,
+}
+
+impl ProbeFields {
+	pub(crate) fn of(path: &Path, info: &spritz_core::MediaInfo) -> Self {
+		let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+		ProbeFields {
+			duration: info
+				.duration
+				.map(spritz_core::format_dlna_duration)
+				.unwrap_or_default(),
+			resolution: info.resolution_attr().unwrap_or_default(),
+			pn: spritz_core::dlna_org_pn_for(ext, info)
+				.unwrap_or("")
+				.to_string(),
+		}
 	}
 }
 
@@ -285,7 +303,8 @@ impl Library {
 			};
 			let slot = &mut self.slots[idx];
 			slot.enabled = true;
-			if let Some(scanned) = root.fresh {
+			if let Some(mut scanned) = root.fresh {
+				keep_probes_recorded_meanwhile(&slot.entries, &mut scanned.entries);
 				slot.entries = scanned.entries;
 				slot.settle_at = scanned.settle_at;
 				slot.scanned = true;
@@ -479,6 +498,32 @@ impl Library {
 	}
 }
 
+/// A background probe may have recorded results in `current` while the
+/// scan that produced `fresh` ran from an older copy; keep them for files
+/// that have not changed since.
+fn keep_probes_recorded_meanwhile(current: &[Entry], fresh: &mut [Entry]) {
+	if fresh.iter().all(|e| e.probed) {
+		return;
+	}
+	let probed: HashMap<&Path, &Entry> = current
+		.iter()
+		.filter(|e| e.probed)
+		.map(|e| (e.path.as_path(), e))
+		.collect();
+	for e in fresh.iter_mut().filter(|e| !e.probed) {
+		if let Some(old) = probed.get(e.path.as_path())
+			&& old.size == e.size
+			&& old.modified == e.modified
+		{
+			e.duration.clone_from(&old.duration);
+			e.resolution.clone_from(&old.resolution);
+			e.pn.clone_from(&old.pn);
+			e.info = old.info.clone();
+			e.probed = true;
+		}
+	}
+}
+
 fn lower_name(p: &Path) -> String {
 	p.file_name()
 		.map(|n| n.to_string_lossy().to_lowercase())
@@ -577,7 +622,7 @@ fn scan(
 }
 
 /// Run `f` on every item, with its index, spread over the available cores.
-fn for_each_parallel<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
+pub(crate) fn for_each_parallel<T: Send>(items: &mut [T], f: impl Fn(usize, &mut T) + Sync) {
 	if items.is_empty() {
 		return;
 	}
@@ -781,6 +826,26 @@ mod tests {
 		assert!(lib.record_probe(&path, size, modified, marker()));
 		assert!(lib.unprobed().is_empty());
 		assert_eq!(lib.files()[0].info.duration, Some(Duration::from_secs(42)));
+	}
+
+	#[test]
+	fn a_probe_recorded_during_a_rescan_survives_the_commit() {
+		let tmp = tempfile::tempdir().unwrap();
+		fs::write(tmp.path().join("one.mp4"), b"x").unwrap();
+		let mut lib = Library::new();
+		let mut plan = lib.plan(&[spec(tmp.path())]);
+		plan.scan(&AtomicBool::new(false), Probe::Later, None, &mut |_| {})
+			.unwrap();
+		lib.commit(plan);
+
+		let mut plan = lib.plan(&[dirty(tmp.path())]);
+		plan.scan(&AtomicBool::new(false), Probe::Now, None, &mut |_| {})
+			.unwrap();
+		let (path, size, modified) = lib.unprobed().remove(0);
+		assert!(lib.record_probe(&path, size, modified, marker()));
+		lib.commit(plan);
+		assert_eq!(lib.files()[0].info.duration, Some(Duration::from_secs(42)));
+		assert!(lib.unprobed().is_empty());
 	}
 
 	#[test]

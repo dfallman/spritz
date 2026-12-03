@@ -9,6 +9,7 @@ authors.workspace = true
 
 [dependencies]
 anyhow = "1.0.102"
+arc-swap = "1"
 axum = "0.8.8"
 dlna = { version = "0.3.0", path = "../dlna" }
 uuid = { version = "1", features = ["v5"] }
@@ -25,6 +26,7 @@ serde_json = "1.0.151"
 if-addrs = "0.15"
 
 [dev-dependencies]
+http-body-util = "0.1"
 tempfile = "3"
 tokio = { version = "1.51.1", features = ["test-util"] }
 
