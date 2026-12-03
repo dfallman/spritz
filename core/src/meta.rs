@@ -1,5 +1,5 @@
-use std::collections::HashMap;
-use std::ffi::OsStr;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -156,6 +156,40 @@ pub fn album_art_sidecar(media: &Path) -> Option<PathBuf> {
 		}
 	}
 	None
+}
+
+/// Whether each media file has a sidecar cover, as [`album_art_sidecar`]
+/// would say, reading each folder once instead of trying every candidate
+/// name per file.
+pub fn album_art_flags(media: &[PathBuf]) -> Vec<bool> {
+	let mut listings: HashMap<&Path, HashSet<OsString>> = HashMap::new();
+	media
+		.iter()
+		.map(|path| {
+			let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+				return false;
+			};
+			let files = listings.entry(dir).or_insert_with(|| regular_files(dir));
+			let stem = stem.to_string_lossy();
+			["jpg", "jpeg", "png"]
+				.iter()
+				.any(|ext| files.contains(OsStr::new(&format!("{stem}.{ext}"))))
+				|| ART_NAMES.iter().any(|n| files.contains(OsStr::new(n)))
+		})
+		.collect()
+}
+
+/// Names of the regular files (not symlinks) in `dir`.
+fn regular_files(dir: &Path) -> HashSet<OsString> {
+	std::fs::read_dir(dir)
+		.map(|entries| {
+			entries
+				.filter_map(Result::ok)
+				.filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+				.map(|e| e.file_name())
+				.collect()
+		})
+		.unwrap_or_default()
 }
 
 /// Sidecar subtitle extensions, in the order a media file's untagged sidecars are listed.
@@ -862,6 +896,42 @@ fn ebml_float(data: &[u8]) -> Option<f64> {
 mod tests {
 	use super::*;
 	use std::fs;
+
+	#[test]
+	fn album_art_flags_agree_with_album_art_sidecar() {
+		let tmp = tempfile::tempdir().unwrap();
+		let with_stem = tmp.path().join("a");
+		let with_cover = tmp.path().join("b");
+		let bare = tmp.path().join("c");
+		let linked = tmp.path().join("d");
+		for d in [&with_stem, &with_cover, &bare, &linked] {
+			fs::create_dir(d).unwrap();
+		}
+		fs::write(with_stem.join("Film.mkv"), b"x").unwrap();
+		fs::write(with_stem.join("Film.png"), b"x").unwrap();
+		fs::write(with_stem.join("Other.mkv"), b"x").unwrap();
+		fs::write(with_cover.join("Song.mp3"), b"x").unwrap();
+		fs::write(with_cover.join("folder.jpg"), b"x").unwrap();
+		fs::write(bare.join("Clip.mp4"), b"x").unwrap();
+		fs::create_dir(bare.join("cover.jpg")).unwrap();
+		fs::write(linked.join("Show.mkv"), b"x").unwrap();
+		#[cfg(unix)]
+		std::os::unix::fs::symlink(with_stem.join("Film.png"), linked.join("Show.jpg")).unwrap();
+
+		let media = vec![
+			with_stem.join("Film.mkv"),
+			with_stem.join("Other.mkv"),
+			with_cover.join("Song.mp3"),
+			bare.join("Clip.mp4"),
+			linked.join("Show.mkv"),
+		];
+		let expected: Vec<bool> = media
+			.iter()
+			.map(|m| album_art_sidecar(m).is_some())
+			.collect();
+		assert_eq!(expected, vec![true, false, true, false, false]);
+		assert_eq!(album_art_flags(&media), expected);
+	}
 
 	#[test]
 	fn format_dlna_duration_uses_h_mm_ss_mmm() {

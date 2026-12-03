@@ -14,6 +14,10 @@ Every server capability ships in both the `spritz` CLI and Spritz Server, implem
 the upstream crates; the GUI only presents it. The one exception: iCloud rendezvous needs an
 app bundle and an iCloud entitlement, so only Spritz Server publishes it.
 
+Watching folders for changes is a capability of both (`spritz --watch`). Spritz Server notices
+changes with its own FSEvents watcher, because of the sandbox; what a change does (the rescan,
+the reload, the NOTIFY) is upstream.
+
 ## Version 1
 
 ### Identity endpoint

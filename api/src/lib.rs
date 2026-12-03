@@ -4,27 +4,28 @@ use axum::{
 	http::{HeaderMap, HeaderValue, Method, StatusCode, header},
 	middleware::{self, Next},
 	response::IntoResponse,
-	routing::get,
 };
 use dlna::FolderNode;
 use spritz_core::{
-	album_art_sidecar, decode_rel_path, find_media_with_progress, is_audio, media_url_path,
-	open_media_file, sort_media_paths, unique_canonical_roots, valid_http_host,
+	album_art_sidecar, decode_rel_path, media_url_path, open_media_file, unique_canonical_roots,
+	valid_http_host,
 };
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tower_http::set_header::SetResponseHeaderLayer;
 use uuid::Uuid;
 
 pub mod bonjour;
 pub mod identity;
+pub mod library;
+pub mod live;
 pub mod netcheck;
 pub mod peers;
 pub mod report;
 pub mod track;
+pub mod watch;
 
 /// Shared HTTP state for the media, art, and M3U handlers.
 #[derive(Clone)]
@@ -33,16 +34,31 @@ pub struct AppState {
 	pub media_files: Vec<PathBuf>,
 }
 
-/// `allow_remote`: also answer peers outside the local network (see
-/// [`peers::local_only`]); off by default in the CLI.
-pub async fn start_server(
-	port: u16,
-	bind: IpAddr,
-	name: &str,
-	media_dirs: Vec<PathBuf>,
-	allow_remote: bool,
-) -> anyhow::Result<()> {
-	let media_dirs = unique_canonical_roots(&media_dirs);
+/// How to run [`start_server`].
+#[derive(Clone, Debug)]
+pub struct ServeOptions {
+	pub port: u16,
+	pub bind: IpAddr,
+	/// Friendly name shown to DLNA clients.
+	pub name: String,
+	pub folders: Vec<PathBuf>,
+	/// Also answer peers outside the local network (see
+	/// [`peers::local_only`]); off by default in the CLI.
+	pub allow_remote: bool,
+	/// Watch the folders and reload the library when they change.
+	pub watch: bool,
+}
+
+pub async fn start_server(opts: ServeOptions) -> anyhow::Result<()> {
+	let ServeOptions {
+		port,
+		bind,
+		name,
+		folders,
+		allow_remote,
+		watch,
+	} = opts;
+	let media_dirs = unique_canonical_roots(&folders);
 	if media_dirs.is_empty() {
 		anyhow::bail!("no readable source directories");
 	}
@@ -51,100 +67,59 @@ pub async fn start_server(
 	let listener = bound.listener;
 	let port = listener.local_addr()?.port();
 
-	let dirs = media_dirs.clone();
-	let indexed = tokio::task::spawn_blocking(move || {
-		let mut media_files = Vec::new();
+	let folders: Vec<library::FolderSpec> = media_dirs
+		.iter()
+		.map(|path| library::FolderSpec {
+			path: path.clone(),
+			dirty: false,
+		})
+		.collect();
+	let scan_folders = folders.clone();
+	// Probing waits until HTTP is up, so a large library is served at once
+	// and durations and resolutions fill in behind it.
+	let library = tokio::task::spawn_blocking(move || {
+		let mut library = library::Library::new();
+		let mut plan = library.plan(&scan_folders);
 		let mut progress = ScanProgress::for_stdout();
-		for dir in &dirs {
-			let before = media_files.len();
-			match find_media_with_progress(dir, &mut |n| progress.update(before + n)) {
-				Ok(mut found) => media_files.append(&mut found),
-				Err(e) => tracing::warn!("could not scan {}: {e}", dir.display()),
-			}
-		}
+		let never = std::sync::atomic::AtomicBool::new(false);
+		let scanned = plan.scan(
+			&never,
+			library::Probe::Later,
+			Some(std::time::SystemTime::now()),
+			&mut |n| progress.update(n),
+		);
 		progress.finish();
-		sort_media_paths(&mut media_files);
-
-		let records = describe_media(&media_files);
-		let media_subs = spritz_core::sidecar_subtitles(&media_files);
-		let mut media_sizes = Vec::with_capacity(records.len());
-		let mut media_dates = Vec::with_capacity(records.len());
-		let mut media_has_art = Vec::with_capacity(records.len());
-		for record in records {
-			media_sizes.push(record.size);
-			media_dates.push(record.date);
-			media_has_art.push(record.has_art);
+		if scanned.is_ok() {
+			library.commit(plan);
 		}
-
-		let mut folder_nodes = build_folder_tree(&dirs, &media_files);
-		sort_folder_tree(&mut folder_nodes, &media_files);
-
-		let mut video_idx = Vec::new();
-		let mut audio_idx = Vec::new();
-		for (i, path) in media_files.iter().enumerate() {
-			if is_audio(path) {
-				audio_idx.push(i);
-			} else {
-				video_idx.push(i);
-			}
-		}
-
-		(
-			media_files,
-			media_sizes,
-			media_dates,
-			media_has_art,
-			media_subs,
-			folder_nodes,
-			video_idx,
-			audio_idx,
-		)
+		library
 	})
 	.await?;
 
-	let (
-		media_files,
-		media_sizes,
-		media_dates,
-		media_has_art,
-		media_subs,
-		folder_nodes,
-		video_idx,
-		audio_idx,
-	) = indexed;
-
-	let probes = dlna::ProbeCache::empty(media_files.len());
-	spawn_probe(media_files.clone(), std::sync::Arc::clone(&probes));
-
-	println!("Indexed {} media file(s)", media_files.len());
-	for file in &media_files {
-		tracing::debug!("  {}", file.display());
-	}
-
 	let ip = advertised_ip(bind, primary_ipv4());
-	let friendly_name = friendly_name(name);
-
+	let friendly_name = friendly_name(&name);
 	let clients = dlna::clients::ClientTracker::default();
-	let dlna_config = Arc::new(dlna::DlnaConfig {
-		device_uuid: stable_device_uuid(),
-		friendly_name: friendly_name.clone(),
-		http_port: port,
-		local_ip: ip,
-		http_ipv4: bound.ipv4,
-		http_ipv6: bound.ipv6,
-		media_dirs: media_dirs.clone(),
-		media_files: media_files.clone(),
-		media_sizes,
-		media_dates,
-		probes,
-		media_has_art,
-		media_subs,
-		video_idx,
-		audio_idx,
-		folder_nodes,
-		event_hub: dlna::event::EventHub::default(),
-		clients: clients.clone(),
-	});
+	let live = live::LiveLibrary::new(
+		library,
+		folders,
+		library::Identity {
+			device_uuid: stable_device_uuid(),
+			friendly_name: friendly_name.clone(),
+			http_port: port,
+			local_ip: ip,
+			http_ipv4: bound.ipv4,
+			http_ipv6: bound.ipv6,
+			clients: clients.clone(),
+		},
+		tokio::runtime::Handle::current(),
+	);
+	live.spawn_background_probe();
+
+	println!("Indexed {} media file(s)", live.counts().0);
+	for file in live.files() {
+		tracing::debug!("  {}", file.path.display());
+	}
+	let dlna_config = live.config();
 
 	let hostname = identity::local_hostname();
 	let server_identity = Arc::new(identity::ServerIdentity::new(
@@ -160,46 +135,16 @@ pub async fn start_server(
 		None => Arc::new(move || netcheck::lan_addresses(&netcheck::interfaces(), ip)),
 	};
 
-	let state = Arc::new(AppState {
-		media_dirs,
-		media_files,
-	});
-
-	// Inject DLNA headers on every /m/{i}/ response. Strict clients (Infuse)
-	// refuse to play a stream missing these, even if the raw HTTP is fine.
-	let transfer_mode = HeaderValue::from_static("Streaming");
-	let content_features = HeaderValue::from_static(dlna::DLNA_CONTENT_FEATURES);
-	let dlna_layer = tower::ServiceBuilder::new()
-		.layer(SetResponseHeaderLayer::if_not_present(
-			header::HeaderName::from_static("transfermode.dlna.org"),
-			transfer_mode,
-		))
-		.layer(SetResponseHeaderLayer::if_not_present(
-			header::HeaderName::from_static("contentfeatures.dlna.org"),
-			content_features,
-		));
-
-	// Mount media at /m/{index}/... — only indexed extensions, no symlink follow.
-	let media_routes = Router::new()
-		.route("/m/{idx}/{*path}", get(serve_media).head(serve_media))
-		.layer(dlna_layer);
-
 	let app = Router::new()
-		.route("/spritz", get(generate_m3u))
-		.route("/health", get(|| async { "ok" }))
-		.route("/art/{idx}", get(serve_art).head(serve_art))
-		.merge(media_routes)
-		.merge(dlna::router(Arc::clone(&dlna_config)))
 		.merge(identity::router(
 			Arc::clone(&server_identity),
 			Arc::clone(&addresses),
 		))
-		.layer(middleware::from_fn(access_log))
+		.fallback_service(live.service())
 		.layer(middleware::from_fn_with_state(
 			clients.clone(),
 			track::track_clients,
-		))
-		.with_state(Arc::clone(&state));
+		));
 	// Outermost, so refused peers are neither tracked nor logged as access.
 	let app = if allow_remote {
 		app
@@ -210,8 +155,7 @@ pub async fn start_server(
 		))
 	};
 
-	// Bind happened before the scan so a busy port fails fast. HTTP and SSDP
-	// start with empty duration and resolution; `spawn_probe` fills those in.
+	// Bind happened before the scan so a busy port fails fast.
 	let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
 	let ssdp = tokio::spawn(dlna::run_ssdp(Arc::clone(&dlna_config), shutdown_rx));
 	// run_ssdp returns at once when UDP 1900 is taken; give that a moment to show.
@@ -264,6 +208,16 @@ pub async fn start_server(
 	};
 	// Players the firewall hides from SSDP still show up here: mDNSResponder
 	// is exempt from it. Failure only logs.
+	live.set_on_reload(|o| {
+		if o.changed {
+			println!("{}", library_updated_line(o));
+		}
+	});
+	let watcher = watch.then(|| {
+		println!("Watching for changes");
+		watch::spawn(Arc::clone(&live), media_dirs.clone())
+	});
+
 	let players = bonjour::browse_players(clients.clone())
 		.map_err(|e| tracing::warn!("Bonjour browse: {e}"))
 		.ok();
@@ -306,8 +260,11 @@ pub async fn start_server(
 			None
 		}
 	};
+	// Stop any rescan or background probe, so quitting never waits for one.
+	live.cancel();
 	check_task.abort();
 	report_task.abort();
+	drop(watcher);
 	drop(players);
 	drop(bonjour);
 	if let Some(result) = serve_result {
@@ -325,6 +282,15 @@ pub async fn serve_http(listener: tokio::net::TcpListener, app: Router) -> std::
 		app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
 	)
 	.await
+}
+
+/// The line printed when a reload changes the served files.
+fn library_updated_line(o: &live::ReloadOutcome) -> String {
+	let files = if o.media_count == 1 { "file" } else { "files" };
+	format!(
+		"Library updated: {} added, {} removed ({} {files})",
+		o.added, o.removed, o.media_count
+	)
 }
 
 /// HTTP listener plus which IP families it actually accepts.
@@ -412,121 +378,6 @@ impl<W: std::io::Write> ScanProgress<W> {
 		}
 		self.drawn = false;
 	}
-}
-
-struct FileRecord {
-	size: u64,
-	date: String,
-	has_art: bool,
-}
-
-fn file_record(path: &Path) -> FileRecord {
-	let (size, date) = match std::fs::metadata(path) {
-		Ok(meta) => (
-			meta.len(),
-			meta.modified()
-				.map(spritz_core::dc_date)
-				.unwrap_or_else(|_| "2000-01-01".into()),
-		),
-		Err(_) => (0, "2000-01-01".into()),
-	};
-	FileRecord {
-		size,
-		date,
-		has_art: spritz_core::album_art_sidecar(path).is_some()
-			|| spritz_core::has_embedded_art(path),
-	}
-}
-
-struct ProbeFields {
-	duration: String,
-	resolution: String,
-	pn: String,
-}
-
-fn probe_fields(path: &Path) -> ProbeFields {
-	let info = spritz_core::probe_media(path);
-	let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-	ProbeFields {
-		duration: info
-			.duration
-			.map(spritz_core::format_dlna_duration)
-			.unwrap_or_default(),
-		resolution: info.resolution_attr().unwrap_or_default(),
-		pn: spritz_core::dlna_org_pn_for(ext, &info)
-			.unwrap_or("")
-			.to_string(),
-	}
-}
-
-fn spawn_probe(files: Vec<PathBuf>, probes: std::sync::Arc<std::sync::RwLock<dlna::ProbeCache>>) {
-	if files.is_empty() {
-		return;
-	}
-	let _ = std::thread::Builder::new()
-		.name("spritz-probe".into())
-		.spawn(move || fill_probes(&files, &probes));
-}
-
-fn fill_probes(files: &[PathBuf], probes: &std::sync::RwLock<dlna::ProbeCache>) {
-	if files.is_empty() {
-		return;
-	}
-	let workers = std::thread::available_parallelism()
-		.map(|n| n.get())
-		.unwrap_or(1)
-		.min(files.len())
-		.max(1);
-	let chunk = files.len().div_ceil(workers);
-	std::thread::scope(|scope| {
-		for (offset, chunk_paths) in files.chunks(chunk).enumerate() {
-			let start = offset * chunk;
-			scope.spawn(move || {
-				for (i, path) in chunk_paths.iter().enumerate() {
-					let fields = probe_fields(path);
-					let mut guard = probes.write().unwrap_or_else(|err| err.into_inner());
-					let idx = start + i;
-					if let Some(slot) = guard.durations.get_mut(idx) {
-						*slot = fields.duration;
-					}
-					if let Some(slot) = guard.resolutions.get_mut(idx) {
-						*slot = fields.resolution;
-					}
-					if let Some(slot) = guard.pns.get_mut(idx) {
-						*slot = fields.pn;
-					}
-				}
-			});
-		}
-	});
-}
-
-/// Stat files on a thread pool. Output stays aligned with `files`.
-/// Duration and resolution are filled later by `fill_probes`.
-fn describe_media(files: &[PathBuf]) -> Vec<FileRecord> {
-	if files.is_empty() {
-		return Vec::new();
-	}
-	let workers = std::thread::available_parallelism()
-		.map(|n| n.get())
-		.unwrap_or(1)
-		.min(files.len())
-		.max(1);
-	let chunk = files.len().div_ceil(workers);
-	let mut slots: Vec<Option<FileRecord>> = (0..files.len()).map(|_| None).collect();
-	std::thread::scope(|scope| {
-		for (files_chunk, slots_chunk) in files.chunks(chunk).zip(slots.chunks_mut(chunk)) {
-			scope.spawn(move || {
-				for (slot, path) in slots_chunk.iter_mut().zip(files_chunk) {
-					*slot = Some(file_record(path));
-				}
-			});
-		}
-	});
-	slots
-		.into_iter()
-		.map(|slot| slot.expect("every media file is described"))
-		.collect()
 }
 
 fn bind_dual_stack(port: u16) -> anyhow::Result<tokio::net::TcpListener> {
@@ -689,7 +540,7 @@ pub async fn serve_media(
 	State(state): State<Arc<AppState>>,
 	req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
-	let Some((idx, relative)) = media_request(req.uri().path()) else {
+	let Some((idx, relative)) = slot_request("/m/", req.uri().path()) else {
 		return StatusCode::NOT_FOUND.into_response();
 	};
 	let Some(root) = state.media_dirs.get(idx).cloned() else {
@@ -705,8 +556,9 @@ pub async fn serve_media(
 	serve_opened(file, mime, req).await
 }
 
-fn media_request(uri_path: &str) -> Option<(usize, PathBuf)> {
-	let rest = uri_path.strip_prefix("/m/")?;
+/// The slot index and decoded relative path of a `{prefix}{idx}/{path}` request.
+fn slot_request(prefix: &str, uri_path: &str) -> Option<(usize, PathBuf)> {
+	let rest = uri_path.strip_prefix(prefix)?;
 	let (idx, tail) = rest.split_once('/')?;
 	if idx.is_empty() || tail.is_empty() {
 		return None;
@@ -715,22 +567,28 @@ fn media_request(uri_path: &str) -> Option<(usize, PathBuf)> {
 	Some((idx, decode_rel_path(tail)?))
 }
 
-/// Album art handler for `GET|HEAD /art/{idx}`.
+/// Album art handler for `GET|HEAD /art/{idx}/{path}`: the sidecar cover of
+/// the media file at `path` in root `idx`. Addressed by path, like media, so
+/// an art URL a client cached keeps pointing at the same file's art when the
+/// library changes.
 pub async fn serve_art(
-	axum::extract::Path(idx): axum::extract::Path<usize>,
 	State(state): State<Arc<AppState>>,
 	req: axum::http::Request<axum::body::Body>,
 ) -> axum::response::Response {
-	let Some(media) = state.media_files.get(idx).cloned() else {
+	let Some((idx, relative)) = slot_request("/art/", req.uri().path()) else {
 		return StatusCode::NOT_FOUND.into_response();
 	};
-	let roots = state.media_dirs.clone();
+	let Some(root) = state.media_dirs.get(idx).cloned() else {
+		return StatusCode::NOT_FOUND.into_response();
+	};
 	let opened = tokio::task::spawn_blocking(move || {
+		let media = spritz_core::safe_media_path(&root, &relative)?;
+		let ext = media.extension().and_then(|e| e.to_str())?;
+		if !spritz_core::is_indexed_media(ext) {
+			return None;
+		}
 		let art = album_art_sidecar(&media)?;
-		roots.iter().find_map(|root| {
-			let relative = art.strip_prefix(root).ok()?;
-			open_media_file(root, relative)
-		})
+		open_media_file(&root, art.strip_prefix(&root).ok()?)
 	})
 	.await
 	.ok()
@@ -1015,6 +873,8 @@ fn ensure_folder(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use axum::routing::get;
+	use spritz_core::sort_media_paths;
 
 	#[test]
 	fn uuid_from_identity_is_stable_for_the_same_input() {
@@ -1071,6 +931,30 @@ mod tests {
 	}
 
 	#[test]
+	fn library_updated_line_counts_files() {
+		let o = live::ReloadOutcome {
+			changed: true,
+			added: 2,
+			removed: 1,
+			media_count: 148,
+			folder_count: 1,
+		};
+		assert_eq!(
+			library_updated_line(&o),
+			"Library updated: 2 added, 1 removed (148 files)"
+		);
+		let one = live::ReloadOutcome {
+			media_count: 1,
+			added: 1,
+			..o
+		};
+		assert_eq!(
+			library_updated_line(&one),
+			"Library updated: 1 added, 1 removed (1 file)"
+		);
+	}
+
+	#[test]
 	fn friendly_name_defaults_and_truncates() {
 		assert_eq!(friendly_name(""), "Spritz Media Server");
 		assert_eq!(friendly_name("  Living Room  "), "Living Room");
@@ -1120,49 +1004,6 @@ mod tests {
 		assert_eq!(nodes[128].media_indices, vec![0]);
 	}
 
-	#[test]
-	fn fill_probes_publishes_a_wav_duration() {
-		let tmp = tempfile::tempdir().unwrap();
-		let path = tmp.path().join("beep.wav");
-		std::fs::write(&path, tiny_wav(2)).unwrap();
-		let probes = dlna::ProbeCache::empty(1);
-		assert!(probes.read().unwrap().durations[0].is_empty());
-		fill_probes(&[path], &probes);
-		assert_eq!(probes.read().unwrap().durations[0], "0:00:02.000");
-	}
-
-	fn tiny_wav(duration_secs: u32) -> Vec<u8> {
-		let sr = 8000u32;
-		let data_size = sr * 2 * duration_secs;
-		let mut w = Vec::new();
-		w.extend(b"RIFF");
-		w.extend(&(36 + data_size).to_le_bytes());
-		w.extend(b"WAVEfmt ");
-		w.extend(&16u32.to_le_bytes());
-		w.extend(&1u16.to_le_bytes());
-		w.extend(&1u16.to_le_bytes());
-		w.extend(&sr.to_le_bytes());
-		w.extend(&(sr * 2).to_le_bytes());
-		w.extend(&2u16.to_le_bytes());
-		w.extend(&16u16.to_le_bytes());
-		w.extend(b"data");
-		w.extend(&data_size.to_le_bytes());
-		w.extend(vec![0u8; data_size as usize]);
-		w
-	}
-
-	#[test]
-	fn describe_media_keeps_records_aligned() {
-		let tmp = tempfile::tempdir().unwrap();
-		let first = tmp.path().join("a.mp4");
-		let second = tmp.path().join("b.mp3");
-		std::fs::write(&first, b"x").unwrap();
-		std::fs::write(&second, b"y").unwrap();
-		let records = describe_media(&[first, second]);
-		assert_eq!(records.len(), 2);
-		assert_eq!(records[1].size, 1);
-	}
-
 	#[tokio::test]
 	async fn serve_media_serves_a_percent_encoded_name() {
 		use tower::ServiceExt;
@@ -1187,13 +1028,68 @@ mod tests {
 		assert_eq!(&body[..], b"xyz");
 	}
 
+	fn art_app(root: &Path) -> Router {
+		let mut media_files = spritz_core::find_media(root).unwrap();
+		sort_media_paths(&mut media_files);
+		let state = Arc::new(AppState {
+			media_dirs: vec![root.to_path_buf()],
+			media_files,
+		});
+		Router::new()
+			.route("/art/{idx}/{*path}", get(serve_art).head(serve_art))
+			.with_state(state)
+	}
+
+	async fn get_status_and_body(app: Router, uri: &str) -> (StatusCode, Vec<u8>) {
+		use tower::ServiceExt;
+		let req = axum::http::Request::builder()
+			.uri(uri)
+			.body(axum::body::Body::empty())
+			.unwrap();
+		let res = app.oneshot(req).await.unwrap();
+		let status = res.status();
+		let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+		(status, body.to_vec())
+	}
+
+	#[tokio::test]
+	async fn serve_art_finds_the_cover_by_media_path() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::write(tmp.path().join("Film Night.mp4"), b"film").unwrap();
+		std::fs::write(tmp.path().join("Film Night.jpg"), b"cover").unwrap();
+		let (status, body) =
+			get_status_and_body(art_app(tmp.path()), "/art/0/Film%20Night.mp4").await;
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(body, b"cover");
+	}
+
+	#[tokio::test]
+	async fn serve_art_rejects_traversal() {
+		let tmp = tempfile::tempdir().unwrap();
+		let inner = tmp.path().join("inner");
+		std::fs::create_dir(&inner).unwrap();
+		std::fs::write(tmp.path().join("x.mp4"), b"film").unwrap();
+		std::fs::write(tmp.path().join("x.jpg"), b"cover").unwrap();
+		let (status, _) = get_status_and_body(art_app(&inner), "/art/0/..%2Fx.mp4").await;
+		assert_eq!(status, StatusCode::NOT_FOUND);
+	}
+
+	#[tokio::test]
+	async fn serve_art_by_index_is_gone() {
+		let tmp = tempfile::tempdir().unwrap();
+		std::fs::write(tmp.path().join("a.mp4"), b"film").unwrap();
+		std::fs::write(tmp.path().join("a.jpg"), b"cover").unwrap();
+		let (status, _) = get_status_and_body(art_app(tmp.path()), "/art/0").await;
+		assert_eq!(status, StatusCode::NOT_FOUND);
+	}
+
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn serve_media_accepts_a_non_utf8_percent_encoding() {
 		use std::os::unix::ffi::OsStrExt;
 		use tower::ServiceExt;
 
-		let (idx, relative) = media_request("/m/0/%FF.mp4").unwrap();
+		let (idx, relative) = slot_request("/m/", "/m/0/%FF.mp4").unwrap();
 		assert_eq!(idx, 0);
 		assert_eq!(
 			relative.as_os_str().as_bytes(),
