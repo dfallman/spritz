@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 pub mod bonjour;
 pub mod identity;
+pub mod library;
 pub mod netcheck;
 pub mod peers;
 pub mod report;
