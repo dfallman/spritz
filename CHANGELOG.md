@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-04
+
+### Added
+
+- --watch updates the library in the background without cutting streams
+- Serve the library through a hot-swappable router
+
+### Changed
+
+- Run the CLI on the hot-swappable library
+- Add the hot-reloadable media library to api
+
+### Fixed
+
+- Build without warnings on Linux and drop local-ip-address
+- Address album art by file path so it survives library changes
+
 ## [0.3.0] - 2026-10-07
 
 ### Added
