@@ -11,10 +11,10 @@ authors.workspace = true
 anyhow = "1.0.102"
 arc-swap = "1"
 axum = "0.8.8"
-dlna = { version = "0.3.1", path = "../dlna" }
+dlna = { version = "0.4.0", path = "../dlna" }
 uuid = { version = "1", features = ["v5"] }
 hostname = "0.4"
-spritz-core = { version = "0.3.1", path = "../core" }
+spritz-core = { version = "0.4.0", path = "../core" }
 tokio = { version = "1.51.1", features = ["full"] }
 tokio-util = { version = "0.7.18", features = ["io"] }
 socket2 = "0.6"
