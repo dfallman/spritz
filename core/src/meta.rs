@@ -518,7 +518,8 @@ fn walk_mp4(data: &[u8], mut pos: usize, end: usize, info: &mut MediaInfo) {
 			info.duration = parse_mvhd(payload);
 		} else if kind == b"tkhd" {
 			if let Some((w, h)) = parse_tkhd(payload)
-				&& w > 0 && h > 0
+				&& w > 0
+				&& h > 0
 				&& info.width.is_none()
 			{
 				info.width = Some(w);
@@ -783,7 +784,8 @@ fn parse_mkv_track_entry(data: &[u8], info: &mut MediaInfo) {
 			}
 			if info.width.is_none()
 				&& let (Some(w), Some(h)) = (width, height)
-				&& w > 0 && h > 0
+				&& w > 0
+				&& h > 0
 			{
 				info.width = Some(w);
 				info.height = Some(h);
